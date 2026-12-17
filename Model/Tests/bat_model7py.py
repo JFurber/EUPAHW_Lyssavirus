@@ -1,0 +1,1670 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Bat SEI model
+- Natural death
+- Carrying capacity
+- 30-tick incubation (Exposed) before Infectious
+- Continuous movement
+- Roosting behavior (sine behaviour leave at positive, return at negative)
+- 'Gate' on the roost
+- ' maturity' of the bats -
+- Mutation dynamics
+- Hibernation and dispersion dynamics
+"""
+
+import random
+import math
+import matplotlib.pyplot as plt
+import matplotlib.animation as animation
+from matplotlib.ticker import MaxNLocator
+import pandas as pd
+
+# -------------------- Parameters --------------------
+INITIAL_BATS = 20
+WORLD_SIZE = 6000
+
+class Roost:
+    def __init__(self, name, x, y, capacity):
+        self.name = name # "Summer Roost" or "Winter Roost"
+        self.x = x
+        self.y = y
+        self.capacity = capacity
+        self.bats = []  # List of bats currently in the roost
+
+
+
+# Roost settings
+summer_roost = Roost(name="Summer Roost", x=WORLD_SIZE / 2, y=WORLD_SIZE / 2, capacity=30)
+winter_roost = Roost(name="Winter Roost", x=WORLD_SIZE + 500 , y=WORLD_SIZE + 500, capacity=100)
+# roosts = [summer_roost]
+
+# ROOST_CENTER = (WORLD_SIZE / 2, WORLD_SIZE / 2)  # central roost
+ROOST_SIZE = 9.15                                 # size of starting box
+
+# Demography
+# BAT_REPRODUCE = 0.1            # percent per tick
+BAT_NATURAL_DEATH = 0.0000005     # probability per tick (all states)
+BAT_CARRYING_CAPACITY = 150  # max bats allowed
+
+# --- Phylogeny logging ---
+transmission_records = []   # who infected whom, when, with what strain
+mutation_records = []       # parent strain -> new strain events
+
+
+# -------------------- Setup of Timekeeping --------------------
+TICKS_PER_DAY = int(1440/2)
+DAYS_PER_YEAR = 365
+MONTH_LENGTHS = [31,28,31,30,31,30,31,31,30,31,30,31]
+
+def get_time(tick):
+    day_of_year = (tick // TICKS_PER_DAY) % DAYS_PER_YEAR
+    minute_of_day = tick % TICKS_PER_DAY
+    
+    # sine curve for daylight (0 = midnight, 1 = noon)
+    light = 0.5 * (math.sin(2*math.pi*minute_of_day/TICKS_PER_DAY - math.pi/2) + 1)
+    
+    # month + day in month
+    m = 1
+    d = day_of_year
+    for ml in MONTH_LENGTHS:
+        if d < ml:
+            break
+        d -= ml
+        m += 1
+    
+    return {
+        "minute": minute_of_day,
+        "day_of_year": day_of_year,
+        "month": m,
+        "day_in_month": d+1,
+        "light": light
+    }
+
+
+# Age & Lifespan
+YEARS_TO_TICKS = TICKS_PER_DAY * DAYS_PER_YEAR
+MAX_LIFESPAN_YEARS = 19
+
+# -------------------- Timekeeping of disease --------------------
+# Disease (SEIR)
+INCUBATION_TICKS = 30   * TICKS_PER_DAY       # E -> I after this many ticks
+DISEASE_SPREAD_CHANCE = 0.10  # per-tick chance to infect an S nearby (I only)
+DISEASE_DEATH_CHANCE = 0.0000002   # per-tick death chance for I
+
+# Offspring status (usually newborns start Susceptible - nothing to suggest otherwise)
+OFFSPRING_STATUS = "S"
+
+
+# -------------------- Agent --------------------
+#Set up for bat-id number
+next_bat_id = 0
+
+# Define strain properties
+class Strain:
+    def __init__(self, name, transmission_rate, incubation_ticks, death_rate, mutation_rate):
+        self.name = name
+        self.transmission_rate = transmission_rate
+        self.incubation_ticks = incubation_ticks
+        self.death_rate = death_rate
+        self.mutation_rate = mutation_rate
+
+# Initial strain
+strain_a = Strain(name="A", transmission_rate=0.1, incubation_ticks=30 * TICKS_PER_DAY, 
+                  death_rate=0.0000002, mutation_rate=0.0001)
+
+# Store strains in a dictionary for easy access
+strains = {"A": strain_a}
+
+
+class Bat:
+    def __init__(self, x, y, status="S", strain=None, inc_timer=0, age_ticks=0, mature=False, bat_id=None):
+        global next_bat_id
+        self.id = bat_id if bat_id is not None else next_bat_id
+        if bat_id is None:
+            next_bat_id += 1
+        
+        self.x = x
+        self.y = y
+        self.status = status # SEI
+        self.strain = strain  # Add strain information
+        self.inc_timer = inc_timer
+        self.age_ticks = age_ticks
+        self.mature = mature # juvenile or adult
+        self.roost = None
+        self.settled = False
+        self.inside_ticks = 0
+        
+        self.roost = summer_roost  # Start in the summer roost
+        self.dispersed = False      # Track whether the bat has permanently left the summer roost
+        
+        # Make seasonal dispersal individual not global
+        self.is_resident = random.random() < 0.10   # 10% never leave
+        self.return_probability = random.uniform(0.05, 0.30)  # 5–30% chance to return each spring
+
+        # Properties for realistic return to summer roost
+        self.has_fed = False
+        self.planned_return_tick = None
+
+        # --- Age ---
+        self.age_ticks = age_ticks
+        avg_life = MAX_LIFESPAN_YEARS * YEARS_TO_TICKS # average lifespan
+        self.lifespan_ticks = random.gauss(avg_life, 0.2 * avg_life) # Assigns a random number generated by the Gaussian distribution with mean (average life) and std (20% of average lifespan)
+        
+        if self.lifespan_ticks < 0.5 * avg_life: # This checks if the randomly generated lifespan is less than half of the average lifespan - to check that lifespans are not unrealistically short
+            self.lifespan_ticks = 0.5 * avg_life 
+
+        # --- Maturity ---
+        if age_ticks >= 365 * TICKS_PER_DAY: # after a year, the bat becomes an adult
+            self.mature = True
+        else:
+            self.mature = False
+
+
+    def remove_from_simulation(self, bat_list):
+        # Remove from global list
+        if self in bat_list:
+            bat_list.remove(self)
+    
+        # Remove from roost list if still present
+        if self.roost and self in self.roost.bats:
+            self.roost.bats.remove(self)
+    
+        # Optional: mark as dead for debugging or logging
+        self.dead = True
+
+
+    def seasonal_dispersal(self, tick, bat_list, dispersal_records):
+        time_info = get_time(tick)
+        month = time_info["month"]
+        day_in_month = time_info["day_in_month"]
+    
+        # --- AUTUMN DISPERSAL (September) ---
+        if month == 9 and day_in_month >= 25 and not self.dispersed:  # Trigger dispersal after day 20
+            if not self.is_resident:  # residents never leave
+                if random.random() < 0.05:  # only 5% leave per day
+                    self.dispersed = True
+                    if self in self.roost.bats:
+                        self.roost.bats.remove(self)
+                    self.roost = winter_roost
+                    winter_roost.bats.append(self)  # Add bat to winter roost
+                    
+                    # Move bat outside simulation view
+                    self.x = winter_roost.x + random.uniform(100, 500)  # Move far beyond WORLD_SIZE
+                    self.y = winter_roost.y + random.uniform(100, 500)
+    
+                    # dispersal_records.append({
+                    #     "tick": tick,
+                    #     "day": tick // TICKS_PER_DAY,
+                    #     "bat_id": self.id,
+                    #     "status": self.status,
+                    #     "age_years": self.age_ticks / YEARS_TO_TICKS,
+                    #     "strain": self.strain.name if self.strain else "N/A",
+                    #     "roost": self.roost.name if self.roost else None
+                    # })
+                    
+        # --- SPRING RETURN (April–May) ---
+        elif month in [4, 5] and self.dispersed:
+        
+            # Bat attempts to return
+            if random.random() < self.return_probability:
+        
+                # Successful return if space exists
+                if len(summer_roost.bats) < summer_roost.capacity:
+                    self.dispersed = False
+                    self.roost = summer_roost
+                    self.roost.bats.append(self)
+        
+                # Attempted return but blocked → remove from simulation
+                else:
+                    print(f"Bat {self.id} failed to return (roost full). Removing from simulation.")
+                    self.status = "removed"
+                    self.roost = None
+                   
+                    dispersal_records.append({
+                        "tick": tick,
+                        "day": tick // TICKS_PER_DAY,
+                        "bat_id": self.id,
+                        "status": self.status,
+                        "age_years": self.age_ticks / YEARS_TO_TICKS,
+                        "strain": self.strain.name if self.strain else "N/A",
+                        "roost": self.roost.name if self.roost else None
+                    })
+                    
+                    self.remove_from_simulation(bat_list)
+                    
+                    return False
+        
+            # Did not attempt to return → remove from simulation
+            else:
+                print(f"{tick} Bat {self.id} did not return in spring. Removing from simulation.")
+                self.status = "removed"
+                self.roost = None
+                
+                dispersal_records.append({
+                    "tick": tick,
+                    "day": tick // TICKS_PER_DAY,
+                    "bat_id": self.id,
+                    "status": self.status,
+                    "age_years": self.age_ticks / YEARS_TO_TICKS,
+                    "strain": self.strain.name if self.strain else "N/A",
+                    "roost": self.roost.name if self.roost else None
+                })
+                
+                self.remove_from_simulation(bat_list)
+                
+                
+                return False
+                    
+    
+        # # --- SPRING RETURN (April–May) ---
+        # elif month in [4, 5] and self.dispersed:
+        #     if random.random() < self.return_probability:
+        #         if len(summer_roost.bats) < summer_roost.capacity:
+        #             self.dispersed = False
+        #             self.roost = summer_roost
+        #             self.roost.bats.append(self)
+        #         else:
+        #             print(f"Bat {self.id} blocked from returning to Summer Roost due to capacity.")
+
+    def move(self, tick):
+        time_info = get_time(tick)
+        month = time_info["month"]
+        
+        # # Debugging: Print bat position before moving
+        # print(f"Before move: Bat {self.id} at x={self.x}, y={self.y}")
+    
+        # movement speeds
+        inside_step = 1.0      # slow jitter inside roost
+        outside_step = 100.0     # faster flight outside
+        sleep_jitter = 0.1     # almost stationary
+          
+        # --- WINTER HIBERNATION FOR RESIDENT BATS ---
+        if self.roost == summer_roost and month in [10, 11, 12, 1, 2, 3]:
+            sleep_jitter = 0.1
+    
+            roost_x = self.roost.x - ROOST_SIZE / 2
+            roost_y = self.roost.y - ROOST_SIZE / 2
+    
+            self.x += random.uniform(-sleep_jitter, sleep_jitter)
+            self.y += random.uniform(-sleep_jitter, sleep_jitter)
+    
+            # keep inside roost box
+            if self.x < roost_x: self.x = roost_x
+            if self.x > roost_x + ROOST_SIZE: self.x = roost_x + ROOST_SIZE
+            if self.y < roost_y: self.y = roost_y
+            if self.y > roost_y + ROOST_SIZE: self.y = roost_y + ROOST_SIZE
+    
+            return  # skip all normal movement
+
+        
+        # newborn pups (first 21 days) cannot fly
+        if self.age_ticks < 21 * TICKS_PER_DAY:
+            return  # stay in roost
+        
+        # Get the roost center and boundaries dynamically
+        roost_x = self.roost.x - ROOST_SIZE / 2
+        roost_y = self.roost.y - ROOST_SIZE / 2 
+
+        # Gate on east edge (middle)
+        gate_x = roost_x + ROOST_SIZE
+        gate_y = self.roost.y
+
+        inside_roost = (roost_x <= self.x <= roost_x + ROOST_SIZE and
+                        roost_y <= self.y <= roost_y + ROOST_SIZE)
+        
+        # # Debugging: Print bat position and whether it's inside the roost
+        # print(f"Bat {self.id}: x={self.x}, y={self.y}, inside_roost={inside_roost}")
+
+        time_info = get_time(tick)
+        light = time_info["light"]
+        
+        # NIGHT: bats can leave and return at random times
+        if light > 0.5:
+            self.settled = False
+            self.inside_ticks = 0
+            if inside_roost:
+                # move toward gate until outside
+                dir_x = gate_x - self.x
+                dir_y = gate_y - self.y
+                dist = math.hypot(dir_x, dir_y)
+                if dist > 0:
+                    dir_x /= dist
+                    dir_y /= dist
+                self.x += 1.5 * dir_x + random.uniform(-inside_step, inside_step)
+                self.y += 1.5 * dir_y + random.uniform(-inside_step, inside_step)
+                
+                # # Debugging
+                # print(f"Bat {self.id} moving toward gate: x={self.x}, y={self.y}, dist_to_gate={dist}")
+                
+            else:
+                # Add random feeding event if not already fed
+                if not self.has_fed and random.random() < 0.05:
+                    self.feed(tick)
+                # If bat has fed and has a planned return, check if it's time to return
+                if self.has_fed and self.planned_return_tick is not None and tick >= self.planned_return_tick:
+                    # move toward the gate to return
+                    dir_x = gate_x - self.x
+                    dir_y = gate_y - self.y
+                    dist = math.hypot(dir_x, dir_y)
+                    if dist > 0:
+                        dir_x /= dist
+                        dir_y /= dist
+                    self.x += 8.0 * dir_x + random.uniform(-outside_step*0.05, outside_step*0.05)
+                    self.y += 8.0 * dir_y + random.uniform(-outside_step*0.05, outside_step*0.05)
+                else:
+                    # wander freely outside (larger step)
+                    dx = random.uniform(-outside_step, outside_step)
+                    dy = random.uniform(-outside_step, outside_step)
+                    self.x += dx
+                    self.y += dy
+
+                # If it's almost daylight, force return
+                # Assume light transitions at 0.5, so check if light is about to drop below 0.5
+                # Use a threshold (e.g., 0.55) to start returning before day
+                if light < 0.75:
+                    dir_x = gate_x - self.x
+                    dir_y = gate_y - self.y
+                    dist = math.hypot(dir_x, dir_y)
+                    if dist > 0:
+                        dir_x /= dist
+                        dir_y /= dist
+                    self.x += 8.0 * dir_x + random.uniform(-outside_step*0.05, outside_step*0.05)
+                    self.y += 8.0 * dir_y + random.uniform(-outside_step*0.05, outside_step*0.05)
+
+        # DAY: all bats must be in the roost
+        else:
+            if not inside_roost:
+                # move toward the gate
+                dir_x = gate_x - self.x
+                dir_y = gate_y - self.y
+                dist = math.hypot(dir_x, dir_y)
+                if dist > 0:
+                    dir_x /= dist
+                    dir_y /= dist
+                self.x += 8.0 * dir_x + random.uniform(-outside_step*0.05, outside_step*0.05)
+                self.y += 8.0 * dir_y + random.uniform(-outside_step*0.05, outside_step*0.05)
+            else:
+                # inside: count ticks
+                self.inside_ticks += 1
+                if not self.settled and self.inside_ticks > 10:
+                    self.settled = True
+
+                if self.settled:
+                    # sleeping
+                    self.x += random.uniform(-sleep_jitter, sleep_jitter)
+                    self.y += random.uniform(-sleep_jitter, sleep_jitter)
+                else:
+                    # moving around before settling
+                    self.x += random.uniform(-inside_step, inside_step)
+                    self.y += random.uniform(-inside_step, inside_step)
+
+                # keep inside roost box
+                if self.x < roost_x: self.x = roost_x
+                if self.x > roost_x + ROOST_SIZE: self.x = roost_x + ROOST_SIZE
+                if self.y < roost_y: self.y = roost_y
+                if self.y > roost_y + ROOST_SIZE: self.y = roost_y + ROOST_SIZE
+
+            # Reset feeding/return for next night
+            self.has_fed = False
+            self.planned_return_tick = None
+
+        # # ----------------------
+        # # Keep inside world bounds
+        # # ----------------------
+        # if self.x < 0: self.x = -self.x
+        # if self.y < 0: self.y = -self.y
+        # if self.x > WORLD_SIZE: self.x = 2 * WORLD_SIZE - self.x
+        # if self.y > WORLD_SIZE: self.y = 2 * WORLD_SIZE - self.y
+        
+    def feed(self, tick):
+        # Call this when the bat finds food at night
+        self.has_fed = True
+        # Plan a random return time between now and end of night
+        # Estimate end of night as next time light < 0.5
+        # For simplicity, use a random offset (e.g., 10% to 90% of night left)
+        # minute = get_time(tick)["minute"] - NOT USED
+        night_length = TICKS_PER_DAY / 2  # half the day is night
+        offset = random.uniform(0.1, 0.9) * night_length
+        self.planned_return_tick = int(tick + offset)
+
+    def step(self, bat_list, tick, dispersal_records):
+        
+        if self.status in ["dead", "dead_natural", "dead_disease","removed"]:
+            dispersal_records.append({
+                "tick": tick,
+                "day": tick // TICKS_PER_DAY,
+                "bat_id": self.id,
+                "status": self.status,
+                "strain": self.strain.name if self.strain is not None else "N/A",
+                "age_years": self.age_ticks / YEARS_TO_TICKS,
+                "roost": "None"
+            })
+            print(f"Bat {self.id} marked as dead on tick {tick}.")
+            # Remove bat from its roost if it has one
+            if self.roost is not None and self in self.roost.bats:
+                self.roost.bats.remove(self)
+                # print(f"Bat {self.id} removed from {self.roost.name} first due to death {tick}.")
+            self.roost = None  # Clear roost assignment
+            return False  # Remove bat from active simulation
+            
+        
+        # call seasonal dispersal
+        result = self.seasonal_dispersal(tick, bat_list, dispersal_records) 
+        if result is False: 
+            return False
+        
+        # Check if the bat has permanently dispersed
+        if self.dispersed:
+            # Still age
+            self.age_ticks += 1
+        
+            # Still die naturally
+            if random.random() < BAT_NATURAL_DEATH:
+                self.status = "dead_natural"
+                dispersal_records.append({
+                    "tick": tick,
+                    "day": tick // TICKS_PER_DAY,
+                    "bat_id": self.id,
+                    "status": self.status,
+                    "strain": self.strain.name if self.strain else "N/A",
+                    "age_years": self.age_ticks / YEARS_TO_TICKS,
+                    "roost": "Winter Roost"
+                })
+                return False
+
+            # Still check seasonal return
+            # result = self.seasonal_dispersal(tick, bat_list, dispersal_records)
+            # if result is False:
+            #     return False        
+            # Do NOT move, do NOT reproduce, do NOT transmit disease
+            return True
+
+        # Debugging: Check roost consistency
+        if self.roost is None:
+            print(f"Error STEP FUNCTION: Bat {self.id} has no assigned roost during step.")
+            return False
+        
+        # movement
+        self.move(tick)
+            
+        # Age update
+        self.age_ticks += 1
+        
+        # Check if bat has exceeded its lifespan
+        if self.age_ticks >= self.lifespan_ticks:
+            # Introduce a probabilistic chance of death after exceeding lifespan
+            if random.random() < 0.01:  # 1% chance of dying per tick after lifespan
+                self.status = "dead_natural"
+                dispersal_records.append({
+                    "tick": tick,
+                    "day": tick // TICKS_PER_DAY,
+                    "bat_id": self.id,
+                    "status": self.status,
+                    "strain": self.strain.name if self.strain else "N/A",
+                    "age_years": self.age_ticks / YEARS_TO_TICKS,
+                    "roost": self.roost.name if self.roost else None
+                })
+                print(f"Bat {self.id} died naturally at age {self.age_ticks / (TICKS_PER_DAY * DAYS_PER_YEAR):.2f} years.")
+                return False  # Remove bat from active simulation
+    
+        # ---- maturity check ----
+        # fledge after 21 days, then wait until 1 year for sexual maturity
+        if not self.mature and self.age_ticks >= 365 * TICKS_PER_DAY:
+            self.mature = True
+    
+        # natural death (extra random chance)
+        if random.random() < BAT_NATURAL_DEATH:
+            self.status = "dead_natural"
+            dispersal_records.append({
+                "tick": tick,
+                "day": tick // TICKS_PER_DAY,
+                "bat_id": self.id,
+                "status": self.status,
+                "strain": self.strain.name if self.strain else "N/A",
+                "age_years": self.age_ticks / YEARS_TO_TICKS,
+                "roost": self.roost.name if self.roost else None
+            })
+            return False
+    
+        # disease progression + transmission
+        self.disease_progress_and_transmit(bat_list, tick)
+    
+        # reproduction (seasonal, adults only)
+        if len(bat_list) < BAT_CARRYING_CAPACITY:
+            self.reproduce(bat_list, tick)
+    
+        return True
+
+    def reproduction_probability(self):
+        if self.age_ticks / (TICKS_PER_DAY * DAYS_PER_YEAR) < 2:
+            return 0.2   # young, inexperienced
+        elif self.age_ticks / (TICKS_PER_DAY * DAYS_PER_YEAR) < 5:
+            return 0.8   # prime age
+        else:
+            return 0.4   # older bats
+
+    def reproduce(self, bat_list, tick):
+        if not self.mature:
+            return  # Only mature bats can reproduce
+    
+        time_info = get_time(tick)
+        month = time_info["month"]
+        day_in_month = time_info["day_in_month"]
+    
+        # Breed only once between July–August
+        if month in [7, 8] and not hasattr(self, "bred_this_year"):
+            
+            prob = self.reproduction_probability()
+            
+            if random.random() < prob:
+                pup = Bat(
+                    self.x, self.y,  # Position near parent
+                    status=OFFSPRING_STATUS,
+                    strain=None,  # Newborns start without strain
+                    age_ticks=0,  # Newborns start at age 0
+                    mature=False  # Newborns are immature
+                )
+                pup.roost = self.roost  # Assign roost to newborn
+                self.roost.bats.append(pup)  # Add newborn to roost's bat list
+                bat_list.append(pup)  # Add newborn to global bat list
+            self.bred_this_year = time_info["day_of_year"]  # Record breeding year for parent
+    
+            # Debugging message for newborn
+            # print(f"Reproduction: Bat {pup.id} born and added to {pup.roost.name}.")
+    
+        # Reset breeding flag at start of year
+        if month == 1 and day_in_month == 1 and hasattr(self, "bred_this_year"):
+            del self.bred_this_year
+    
+    def infect(self, other):
+    # Ensure the other bat is susceptible and assign the strain
+        if other.status == "S" and random.random() < self.strain.transmission_rate:
+            other.status = "E"
+            other.inc_timer = self.strain.incubation_ticks
+            other.strain = self.strain  # Assign the same strain as the infectious bat
+             
+    def disease_progress_and_transmit(self, bat_list, tick):
+        global strains, transmission_records, mutation_records
+    
+        if self.status.startswith("dead"):
+            return
+    
+        # --- Exposed: incubation countdown ---
+        if self.status == "E":
+            self.inc_timer -= 1
+            if self.inc_timer <= 0:
+                self.status = "I"
+            return
+    
+        # --- Infectious dynamics ---
+        if self.status == "I":
+    
+            time_info = get_time(tick)
+            month = time_info["month"]
+    
+            # --- WINTER: no transmission, reduced activity ---
+            if month in [10, 11, 12, 1, 2, 3]:
+                if random.random() > 0.05:
+                    return
+    
+            # --- Disease death ---
+            if random.random() < self.strain.death_rate:
+                self.status = "dead_disease"
+                return
+    
+            # --- Mutation event ---
+            if random.random() < self.strain.mutation_rate:
+                old_strain = self.strain.name
+                new_strain_name = old_strain + random.choice(["X", "Y", "Z"])
+    
+                if new_strain_name not in strains:
+                    new_strain = Strain(
+                        name=new_strain_name,
+                        transmission_rate=self.strain.transmission_rate * random.uniform(0.8, 1.2),
+                        incubation_ticks=int(self.strain.incubation_ticks * random.uniform(0.8, 1.2)),
+                        death_rate=self.strain.death_rate * random.uniform(0.8, 1.2),
+                        mutation_rate=self.strain.mutation_rate * random.uniform(0.8, 1.2)
+                    )
+                    strains[new_strain_name] = new_strain
+    
+                # --- LOG MUTATION ---
+                mutation_records.append({
+                    "tick": tick,
+                    "bat_id": self.id,
+                    "parent_strain": old_strain,
+                    "new_strain": new_strain_name
+                })
+    
+                self.strain = strains[new_strain_name]
+    
+            # --- Transmission to susceptibles ---
+            for w in bat_list:
+                if w is not self and w.status == "S":
+                    dist = math.hypot(self.x - w.x, self.y - w.y)
+                    if dist < 0.1 and random.random() < self.strain.transmission_rate:
+    
+                        # Infect the susceptible
+                        w.status = "E"
+                        w.inc_timer = self.strain.incubation_ticks
+                        w.strain = self.strain
+    
+                        # --- LOG TRANSMISSION ---
+                        transmission_records.append({
+                            "tick": tick,
+                            "infector_id": self.id,
+                            "infectee_id": w.id,
+                            "strain_name": w.strain.name
+                        })
+            
+            
+    # def disease_progress_and_transmit(self, bat_list,tick):
+    #     global strains
+        
+    #     if self.status.startswith("dead"): 
+    #         return
+    
+    #     if self.status == "E":
+    #         # Count down incubation
+    #         self.inc_timer -= 1
+    #         if self.inc_timer <= 0:
+    #             self.status = "I"  # Transition to infectious
+    #         return
+         
+    #     if self.status == "I":
+
+    #         # --- WINTER HIBERNATION: NO TRANSMISSION ---
+    #         time_info = get_time(tick)
+    #         month = time_info["month"]
+        
+    #         # Winter months: Oct–Mar
+    #         if month in [10, 11, 12, 1, 2, 3]:
+    #             # Infectious bats still die naturally, but do NOT transmit or mutate
+    #             if random.random() > 0.05: # 95% reduction 
+    #                 # if random.random() < self.strain.death_rate: 
+    #                 #     self.status = "dead" # do not die during hibernation, with tranmission happening 5% of the time
+    #                 return
+            
+    #         # Infectious bats never recover
+    #         else:
+    #             if random.random() < self.strain.death_rate:
+    #                 self.status = "dead_disease"
+    #                 return
+    
+    #         # Mutation: chance for the strain to mutate during infection
+    #         if random.random() < self.strain.mutation_rate:
+    #             new_strain_name = self.strain.name + random.choice(["X", "Y", "Z"])
+    #             if new_strain_name not in strains:
+    #                 # Create a new strain with slightly altered properties
+    #                 new_strain = Strain(
+    #                     name=new_strain_name,
+    #                     transmission_rate=self.strain.transmission_rate * random.uniform(0.8, 1.2),
+    #                     incubation_ticks=int(self.strain.incubation_ticks * random.uniform(0.8, 1.2)),
+    #                     death_rate=self.strain.death_rate * random.uniform(0.8, 1.2),
+    #                     mutation_rate=self.strain.mutation_rate * random.uniform(0.8, 1.2)
+    #                 )
+    #                 strains[new_strain_name] = new_strain
+    
+    #             # Update the bat's strain to the new mutated strain
+    #             self.strain = strains[new_strain_name]
+    
+    #         # Transmit to susceptibles
+    #         for w in bat_list:
+    #             if w is not self and w.status == "S":  # Infect susceptible bats
+    #                 dist = math.hypot(self.x - w.x, self.y - w.y)
+    #                 if dist < 0.1 and random.random() < self.strain.transmission_rate:
+    #                     w.status = "E"  # Change status to exposed
+    #                     w.inc_timer = self.strain.incubation_ticks  # Set incubation timer
+    
+    #                     # Assign strain with mutation potential
+    #                     if random.random() < self.strain.mutation_rate:
+    #                         # Mutate strain before assigning
+    #                         mutated_strain_name = self.strain.name + random.choice(["X", "Y", "Z"])
+    #                         if mutated_strain_name not in strains:
+    #                             mutated_strain = Strain(
+    #                                 name=mutated_strain_name,
+    #                                 transmission_rate=self.strain.transmission_rate * random.uniform(0.8, 1.2),
+    #                                 incubation_ticks=int(self.strain.incubation_ticks * random.uniform(0.8, 1.2)),
+    #                                 death_rate=self.strain.death_rate * random.uniform(0.8, 1.2),
+    #                                 mutation_rate=self.strain.mutation_rate * random.uniform(0.8, 1.2)
+    #                             )
+    #                             strains[mutated_strain_name] = mutated_strain
+    #                         w.strain = strains[mutated_strain_name]  # Assign mutated strain
+    #                     else:
+    #                         w.strain = self.strain  # Assign original strain
+                        
+    
+    
+                        # Debugging
+                        # print(f"Bat {self.id} infected Bat {w.id} with strain {w.strain.name}.")
+
+# -------------------- Simulation core --------------------
+def setup():
+    # Use the summer roost's center coordinates
+    cx, cy = summer_roost.x, summer_roost.y
+    
+    # Initialize bats within the summer roost boundaries
+    bats = [Bat(
+                cx + random.uniform(-ROOST_SIZE/2, ROOST_SIZE/2),
+                cy + random.uniform(-ROOST_SIZE/2, ROOST_SIZE/2),
+                status="I" if i < 1 else "S", # First bat is infectious, others are susceptible
+                strain=strain_a if i < 1 else None,  # Assign strain to infectious bats
+                age_ticks=random.randint(0, MAX_LIFESPAN_YEARS * YEARS_TO_TICKS),
+                mature=False)
+              for i in range(INITIAL_BATS)]
+    
+    # Assign bats to the summer roost
+    for bat in bats:
+        bat.roost = summer_roost  # Ensure each bat is linked to the summer roost
+        summer_roost.bats.append(bat)  # Add bat to the summer roost's list of bats
+        # print(f"Setup: Bat {bat.id} added to {bat.roost.name}.")  # Debugging
+    
+    return bats
+
+# dispersed_bats = [] # Track bats that have dispersed permanently
+
+# def immigration(bats, tick):
+#     time_info = get_time(tick)
+#     month = time_info["month"]
+
+#     # Immigration only in April–May
+#     if month in [4, 5]:
+#         # Small chance per tick (tune this)
+#         if random.random() < 0.0001:  
+#             # Check if summer roost has space
+#             if len(summer_roost.bats) < summer_roost.capacity - 2:
+#                 new_bat = Bat(
+#                     x=summer_roost.x + random.uniform(-ROOST_SIZE/2, ROOST_SIZE/2),
+#                     y=summer_roost.y + random.uniform(-ROOST_SIZE/2, ROOST_SIZE/2),
+#                     status="S",
+#                     strain=None,
+#                     age_ticks=random.randint(1, 4 * YEARS_TO_TICKS)
+#                 )
+#                 new_bat.roost = summer_roost
+#                 summer_roost.bats.append(new_bat)
+#                 bats.append(new_bat)
+#                 print(f"Immigration: added bat {new_bat.id} at tick {tick}")
+#             else:
+#                 print(f"Immigration blocked: Summer Roost full at tick {tick}")
+
+def immigration(bats, tick):
+    time_info = get_time(tick)
+    month = time_info["month"]
+
+    # Immigration only in April–May
+    if month in [4, 5]:
+        # Small chance per tick (tune this)
+        if random.random() < 0.0001:  
+            # Check if summer roost has space
+            if len(summer_roost.bats) < summer_roost.capacity - 2:
+                # Determine if the bat is infectious
+                is_infectious = random.random() < 0.01  # 1% chance to be infectious
+                
+                new_bat = Bat(
+                    x=summer_roost.x + random.uniform(-ROOST_SIZE / 2, ROOST_SIZE / 2),
+                    y=summer_roost.y + random.uniform(-ROOST_SIZE / 2, ROOST_SIZE / 2),
+                    status="I" if is_infectious else "S",  # Infectious or susceptible
+                    strain=strain_a if is_infectious else None,  # Assign strain if infectious
+                    age_ticks=random.randint(1, 4 * YEARS_TO_TICKS)
+                )
+                new_bat.roost = summer_roost
+                summer_roost.bats.append(new_bat)
+                bats.append(new_bat)
+
+                # Debugging output
+                if is_infectious:
+                    print(f"Immigration: added infectious bat {new_bat.id} at tick {tick}")
+                else:
+                    print(f"Immigration: added susceptible bat {new_bat.id} at tick {tick}")
+            else:
+                print(f"Immigration blocked: Summer Roost full at tick {tick}")
+
+
+def step(bats, tick, dispersal_records):
+    # Remove bats that are dead
+    bats[:] = [bat for bat in bats if bat.step(bats, tick, dispersal_records)]
+            
+    # Add immigration bats 
+    immigration(bats, tick)
+
+    return True
+       
+
+def calculate_start_tick(start_month, start_day):
+    # Calculate day_of_year for the given month and day
+    day_of_year = sum(MONTH_LENGTHS[:start_month - 1]) + (start_day - 1)
+    # Convert day_of_year to ticks
+    start_tick = day_of_year * TICKS_PER_DAY
+    return start_tick
+
+# -------------------- Data recording --------------------
+# bat_counts = []
+# bat_s_history = []
+# bat_e_history = []
+# bat_i_history = []
+# bat_r_history = []
+# ticks = []
+
+# strain_history = {}  # Dictionary to track strain counts over time
+
+def reset_globals():
+    global dispersal_df, df, transmission_record, mutation_record
+    # global bats, dispersal_records, dispersed_bats, bat_counts, bat_s_history, bat_e_history, bat_i_history, ticks
+
+    # Reset global lists and variables
+    # bats = []  # Active bats
+    dispersal_df = []  # Track dispersal events
+    df = []  # Track bats that have dispersed permanently
+    transmission_record = []
+    mutation_record = []
+
+    # Reset history tracking for animation
+    # bat_counts = []
+    # bat_s_history = []
+    # bat_e_history = []
+    # bat_i_history = []
+    # ticks = []
+
+    # Reset roosts
+    summer_roost.bats = []
+    winter_roost.bats = []
+    # --- Phylogeny logging ---
+
+
+
+# def record_data(bats, tick):
+#     global strain_history
+#     strain_counts = {strain_name: 0 for strain_name in strains.keys()}
+#     s_count = e_count = i_count = r_count = 0
+    
+#     for bat in bats:
+#         if bat.status == "S":
+#             s_count += 1
+#         elif bat.status == "E":
+#             e_count += 1
+#             strain_counts[bat.strain.name] += 1
+#         elif bat.status == "I":
+#             i_count += 1
+#             strain_counts[bat.strain.name] += 1
+#         elif bat.status == "dead":
+#             r_count += 1
+    
+#     bat_s_history.append(s_count)
+#     bat_e_history.append(e_count)
+#     bat_i_history.append(i_count)
+#     bat_r_history.append(r_count)
+#     ticks.append(tick)
+    
+#     for strain_name, count in strain_counts.items():
+#         if strain_name not in strain_history:
+#             strain_history[strain_name] = []
+#         strain_history[strain_name].append(count)
+
+
+# def plot_strain_dynamics():
+#     plt.figure(figsize=(10, 6))
+#     for strain_name, counts in strain_history.items():
+#         plt.plot(ticks, counts, label=f"Strain {strain_name}")
+#     plt.xlabel("Ticks")
+#     plt.ylabel("Number of Bats")
+#     plt.title("Strain Dynamics Over Time")
+#     plt.legend()
+#     plt.show()
+
+#%% run simulation
+
+"""
+Runs the simulations and records only at the end of each day 
+"""
+
+def run_simulation(num_ticks=int(YEARS_TO_TICKS * 10)):
+    reset_globals()
+    bats = setup()
+    records = []
+    dispersal_records = []
+
+
+    # death_records = []
+
+    for tick in range(num_ticks):
+
+        # Always run step() so immigration and return logic still happen
+        step(bats, tick, dispersal_records)
+
+        # Daily logging
+        if (tick + 1) % TICKS_PER_DAY == 0:
+
+            if bats:
+                for w in bats:
+                    records.append({
+                        "tick": tick,
+                        "day": tick // TICKS_PER_DAY,
+                        "bat_id": w.id,
+                        "status": w.status,
+                        "strain": w.strain.name if w.strain else "N/A",
+                        "age_years": w.age_ticks / (TICKS_PER_DAY * DAYS_PER_YEAR),
+                        "mature": w.mature,
+                        "roost": w.roost.name if w.roost else "None"
+                    })
+            else:
+                # Record a zero-population day
+                records.append({
+                    "tick": tick,
+                    "day": tick // TICKS_PER_DAY,
+                    "bat_id": None,
+                    "status": "none",
+                    "strain": "N/A",
+                    "age_years": None,
+                    "mature": None,
+                    "roost": "None"
+                })
+                print(f"No active bats at tick {tick}. Waiting for potential return events...")
+        # Convert records to DataFrames
+    df = pd.DataFrame(records)
+    df["strain"] = df["strain"].astype(str)
+    dispersal_df = pd.DataFrame(dispersal_records)
+    transmission_record = pd.DataFrame(transmission_records)
+    mutation_record = pd.DataFrame(mutation_records)
+    return df, dispersal_df, transmission_record, mutation_record
+
+# Run and capture
+df, dispersal_df, transmission_record, mutation_record = run_simulation()
+
+# Print the first few rows of each DataFrame
+print("Standard Bat Records:")
+print(df.head())
+
+print("\nDispersal Events:")
+print(dispersal_df.head())
+
+#%% create summary dataframe
+
+df["day"] = df["tick"] // TICKS_PER_DAY 
+dispersal_df["day"] = dispersal_df["tick"] // TICKS_PER_DAY
+
+dispersal_df["roost"] = "Exited"
+
+
+# Combine death records with the main DataFrame
+df_combined = pd.concat([df, dispersal_df], ignore_index=True)
+
+
+def build_summary(combined_df):
+    summary_rows = []
+    
+
+
+    # Group by tick (or day if you prefer)
+    for day, group in df_combined.groupby("day"):
+        day = group["day"].iloc[0]
+
+        # Basic counts
+        total = len(group)
+        summer = (group["roost"] == "Summer Roost").sum()
+        winter = (group["roost"] == "Winter Roost").sum()
+        exited = (group["roost"] == "Exited").sum()
+        # dispersed = (group["roost"] == "Dispersed").sum() if "Dispersed" in group["roost"].unique() else 0
+
+        # SEIR counts
+        S = (group["status"] == "S").sum()
+        E = (group["status"] == "E").sum()
+        I = (group["status"] == "I").sum()
+        D = (group["status"] == "dead_disease").sum()
+        D_n = (group["status"] == "dead_natural").sum()
+        R = (group["status"] == "removed").sum()
+
+        # Strain counts (auto-detect)
+        strain_counts = group["strain"].value_counts().to_dict()
+
+        # Age stats
+        mean_age = group["age_years"].mean()
+        median_age = group["age_years"].median()
+
+        # Build row
+        row = {
+            "day": day,
+            "total": total,
+            "summer": summer,
+            "winter": winter,
+            "exited": exited,
+            "S": S,
+            "E": E,
+            "I": I,
+            "D": D,
+            "D_n": D_n,
+            "R" : R,
+            "mean_age": mean_age,
+            "median_age": median_age,
+        }
+
+        # Add strain columns dynamically
+        for strain_name, count in strain_counts.items():
+            row[f"strain_{strain_name}"] = count
+
+        summary_rows.append(row)
+
+    # Convert to DataFrame
+    df_summary = pd.DataFrame(summary_rows)
+
+    # Fill missing strain columns with 0
+    df_summary = df_summary.fillna(0)
+
+    return df_summary
+
+df_summary = build_summary(df)
+df_summary.head()
+
+
+
+#%% 1 Population size over time
+
+MONTH_NAMES = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
+
+# Cumulative day boundaries: [0, 31, 59, 90, ...]
+CUM_MONTH = [0]
+for m in MONTH_LENGTHS:
+    CUM_MONTH.append(CUM_MONTH[-1] + m)
+    
+YEAR_LENGTH = CUM_MONTH[-1] # 365
+
+
+def shade_seasons(ax, max_day):
+    MONTH_LENGTHS = [31,28,31,30,31,30,31,31,30,31,30,31]
+
+    # Build cumulative month boundaries
+    CUM_MONTH = [0]
+    for m in MONTH_LENGTHS:
+        CUM_MONTH.append(CUM_MONTH[-1] + m)
+
+    SUMMER_START_MONTH = 4   # April
+    SUMMER_END_MONTH   = 9   # September
+
+    year_length = CUM_MONTH[-1]  # 365
+    num_years = max_day // year_length + 1
+
+    for year in range(num_years):
+        offset = year * year_length
+
+        # Summer shading
+        ax.axvspan(
+            offset + CUM_MONTH[SUMMER_START_MONTH - 1],
+            offset + CUM_MONTH[SUMMER_END_MONTH],
+            color="gold",
+            alpha=0.2
+        )
+
+        # Hibernation shading (before summer)
+        ax.axvspan(
+            offset,
+            offset + CUM_MONTH[SUMMER_START_MONTH - 1],
+            color="lightblue",
+            alpha=0.15
+        )
+
+        # Hibernation shading (after summer)
+        ax.axvspan(
+            offset + CUM_MONTH[SUMMER_END_MONTH],
+            offset + year_length,
+            color="lightblue",
+            alpha=0.15
+        )
+
+
+def plot_population_summer(time, summer):
+    fig, ax = plt.subplots(figsize=(14,6))
+
+    # Main plot
+    ax.plot(time, summer, label="Summer Roost", alpha=0.8)
+    ax.yaxis.set_major_locator(MaxNLocator(integer=True))
+
+    # Seasonal shading
+    shade_seasons(ax, max(time))
+
+    # --- Secondary x-axis for Month/Year ---
+    def days_to_monthyear(days):
+        # Determine year
+        year = days // YEAR_LENGTH
+        day_in_year = days % YEAR_LENGTH
+
+        # Determine month
+        month = 0
+        while month < 12 and day_in_year >= CUM_MONTH[month+1]:
+            month += 1
+
+        return f"{MONTH_NAMES[month]} Y{year}"
+
+    # Create secondary axis
+    secax = ax.secondary_xaxis("top", functions=(lambda d: d, lambda d: d))
+
+    # Show only January of each year
+    tick_positions = []
+    tick_labels = []
+    
+    max_day = int(max(time))
+    num_years = max_day // YEAR_LENGTH + 1
+    
+    for year in range(num_years):
+        day_position = year * YEAR_LENGTH  # January = day 0 of each year
+        tick_positions.append(day_position)
+        tick_labels.append(f"Jan Y{year}")
+
+    secax.set_xticks(tick_positions)
+    secax.set_xticklabels(tick_labels)
+
+    for label in secax.get_xticklabels():
+        label.set_rotation(0)
+        label.set_verticalalignment("center")
+        label.set_horizontalalignment("center")
+
+    
+    # Move secondary axis downward
+    # secax.spines["bottom"].set_position(("outward", 55))
+
+    # Labels
+    ax.set_xlabel("Time (days)")
+    ax.set_ylabel("Number of bats")
+    ax.set_title("Population Dynamics Over Time")
+    ax.legend()
+
+    plt.tight_layout()
+    plt.show()
+
+plot_population_summer(
+    time=df_summary["day"],
+    # total=df_summary["total"],
+    summer=df_summary["summer"]
+    # winter=df_summary["winter"]
+)
+
+def plot_population_total(time, total):
+    fig, ax = plt.subplots(figsize=(12,5))
+
+    ax.plot(time, total, label="Total Population", alpha=0.8)
+
+    ax.yaxis.set_major_locator(MaxNLocator(integer=True))
+
+    # --- Seasonal shading ---
+    DAYS_PER_MONTH = 30  # or use your calendar if you have one
+    SUMMER_START_MONTH = 4   # April
+    SUMMER_END_MONTH   = 9   # September
+
+    summer_start_day = (SUMMER_START_MONTH - 1) * DAYS_PER_MONTH
+    summer_end_day   = SUMMER_END_MONTH * DAYS_PER_MONTH
+
+    max_day = int(max(time))
+    year_length = 12 * DAYS_PER_MONTH
+    num_years = max_day // year_length + 1
+
+    for year in range(num_years):
+        year_offset = year * year_length
+
+        # Summer shading
+        ax.axvspan(
+            year_offset + summer_start_day,
+            year_offset + summer_end_day,
+            color="gold",
+            alpha=0.2
+        )
+
+        # Hibernation shading (before summer)
+        ax.axvspan(
+            year_offset,
+            year_offset + summer_start_day,
+            color="lightblue",
+            alpha=0.15
+        )
+
+        # Hibernation shading (after summer)
+        ax.axvspan(
+            year_offset + summer_end_day,
+            year_offset + year_length,
+            color="lightblue",
+            alpha=0.15
+        )
+
+    plt.xlabel("Time (days)")
+    plt.ylabel("Number of bats")
+    plt.title("Population Dynamics Over Time")
+    plt.legend()
+    plt.tight_layout()
+    plt.show()
+
+plot_population_total(
+    time=df_summary["day"],
+    total=df_summary["total"]
+)
+
+
+
+
+#%% Create Tree
+
+from Bio import Phylo
+from io import StringIO
+import pandas as pd
+
+
+# Step 1: Identify immigrating bats
+# Bats that are infector_id but never appear as infectee_id
+all_infectors = set(transmission_record["infector_id"])
+all_infectees = set(transmission_record["infectee_id"])
+immigrating_bats = all_infectors - all_infectees
+
+print("Immigrating Bats:", immigrating_bats)  # Example: {0, 4, 59}
+
+# Step 2: Build a hierarchical tree structure
+def build_tree(data):
+    tree_dict = {}
+    for _, row in data.iterrows():
+        infector = str(row["infector_id"])
+        infectee = str(row["infectee_id"])
+        
+        # Add infector node if not present
+        if infector not in tree_dict:
+            tree_dict[infector] = []
+        
+        # Add infectee node as child
+        tree_dict[infector].append(infectee)
+    return tree_dict
+
+tree_dict = build_tree(transmission_record)
+
+# Step 3: Convert tree_dict to Newick format
+def dict_to_newick(node, tree_dict):
+    if node not in tree_dict or len(tree_dict[node]) == 0:
+        return node  # Leaf node
+    else:
+        children = ",".join([dict_to_newick(child, tree_dict) for child in tree_dict[node]])
+        return f"({children}){node}"
+
+# Generate Newick format tree
+main_tree_newick = ",".join([dict_to_newick(str(root), tree_dict) for root in immigrating_bats])
+print("Main Tree Newick:", main_tree_newick)  # Example: (11)0,(12)4,(58,52)59;
+
+# Step 4: Visualize the tree using Biopython
+tree = Phylo.read(StringIO(f"({main_tree_newick});"), "newick")
+
+# Customize the tree visualization
+print("\nVisualizing the tree:")
+Phylo.draw_ascii(tree)  # ASCII visualization in the console
+
+
+# plt.figure(figsize=(10, 6))
+Phylo.draw(tree, do_show=False)  # Prevent immediate display
+# plt.savefig("phylogenetic_tree_with_immigrants.png", dpi=300)
+# plt.show()
+
+main_tree_newick = f"{main_tree_newick.rstrip(';')};"
+
+with open("tree.nwk", "w") as f:
+    f.write(main_tree_newick)
+
+
+#%% Create Tree - with x axis representing 1 per transmission
+
+from Bio import Phylo
+from io import StringIO
+import pandas as pd
+
+# Step 1: Identify immigrating bats
+# Bats that are infector_id but never appear as infectee_id
+all_infectors = set(transmission_record["infector_id"])
+all_infectees = set(transmission_record["infectee_id"])
+immigrating_bats = all_infectors - all_infectees
+
+print("Immigrating Bats:", immigrating_bats)  # Example: {0, 4, 59}
+
+# Step 2: Build a hierarchical tree structure
+def build_tree(data):
+    tree_dict = {}
+    for _, row in data.iterrows():
+        infector = str(row["infector_id"])
+        infectee = str(row["infectee_id"])
+        
+        # Add infector node if not present
+        if infector not in tree_dict:
+            tree_dict[infector] = []
+        
+        # Add infectee node as child
+        tree_dict[infector].append(infectee)
+    return tree_dict
+
+tree_dict = build_tree(transmission_record)
+
+# Step 3: Convert tree_dict to Newick format
+def dict_to_newick(node, tree_dict):
+    if node not in tree_dict or len(tree_dict[node]) == 0:
+        return f"{node}:1"
+    else:
+        children = ",".join([dict_to_newick(child, tree_dict) for child in tree_dict[node]])
+        return f"({children}){node}:1"
+
+main_tree_newick = ",".join(
+    dict_to_newick(str(root), tree_dict) for root in immigrating_bats
+)
+
+full_newick = f"({main_tree_newick});"
+
+
+with open("tree1.nwk", "w") as f:
+    f.write(full_newick)
+
+with open("tree1.nwk") as f:
+    print(f.read())
+
+
+
+
+# # Generate Newick format tree
+# main_tree_newick = ",".join([dict_to_newick(str(root), tree_dict) for root in immigrating_bats])
+# print("Main Tree Newick:", main_tree_newick)  # Example: (11)0,(12)4,(58,52)59;
+
+# # Step 4: Visualize the tree using Biopython
+tree = Phylo.read(StringIO(f"({main_tree_newick});"), "newick")
+
+# Customize the tree visualization
+print("\nVisualizing the tree:")
+Phylo.draw_ascii(tree)  # ASCII visualization in the console
+
+
+# plt.figure(figsize=(10, 6))
+Phylo.draw(tree, do_show=False)  # Prevent immediate display
+# plt.savefig("phylogenetic_tree_with_immigrants.png", dpi=300)
+# plt.show()
+
+main_tree_newick = f"{main_tree_newick.rstrip(';')};"
+
+with open("tree.nwk", "w") as f:
+    f.write(main_tree_newick)
+
+
+
+
+#%%  2 SEIR disease dynamics
+
+def plot_seir(time, S, E, I, D):
+    plt.figure(figsize=(10,5))
+    plt.plot(time, S, label="Susceptible")
+    plt.plot(time, E, label="Exposed")
+    plt.plot(time, I, label="Infectious")
+    plt.plot(time, D, label="Disease Deaths")
+
+    plt.xlabel("Time (days)")
+    plt.ylabel("Number of bats")
+    plt.title("SEIR Disease Dynamics")
+    plt.legend()
+    plt.tight_layout()
+    plt.show()
+
+
+plot_seir(
+    time=df_summary["day"], S=df_summary["S"],E=df_summary["E"],I=df_summary["I"], D=df_summary["D"])
+
+
+#%% Plot counts of strains over time
+
+# Group by day and strain, then count the number of bats with each strain on each day
+strain_counts = df.groupby(['day', 'strain']).size().unstack(fill_value=0)
+
+strain_counts = strain_counts.drop(columns=["N/A"], errors="ignore")
+
+# Plot strain prevalence over time
+plt.figure(figsize=(10, 5))
+for strain in strain_counts.columns:
+    plt.plot(strain_counts.index, strain_counts[strain], label=f'Strain {strain}')
+
+plt.xlabel('Day')
+plt.ylabel('Number of Bats')
+plt.title('Strain Prevalence Over Time')
+plt.legend()
+plt.show()
+
+
+
+#%% 5 Age structure histogram
+
+def plot_age_structure(df_summary):
+
+    # plot
+    plt.figure(figsize=(8,5))
+    plt.hist(df_summary["median_age"], bins=20, color="slateblue", edgecolor="black")
+    plt.xlabel("Age (years)")
+    plt.ylabel("Number of bats")
+    plt.title("Age Structure of the Colony (Median Age)")
+    plt.tight_layout()
+    plt.show()
+
+
+plot_age_structure(df_summary)
+
+
+#%% Plot counts of mature and juveniles against time
+
+# Group by tick and maturity
+adults = df[df['mature'] == True].groupby('day').size()
+juveniles = df[df['mature'] == False].groupby('day').size()
+
+plt.figure(figsize=(10,5))
+plt.plot(adults.index, adults.values, label='Adults')
+plt.plot(juveniles.index, juveniles.values, label='Juveniles')
+plt.xlabel('Day')
+plt.ylabel('Number of Bats')
+plt.title('Number of Adults and Juveniles Over Time')
+plt.legend()
+plt.show()
+
+#%%
+
+births = df[df['status'] == 'S'].groupby('day').size()
+deaths = df[df['status'] == 'dead'].groupby('day').size()
+
+plt.figure(figsize=(10, 5))
+plt.plot(births.index, births.values, label='Susceptibles')
+plt.plot(deaths.index, deaths.values, label='Deaths')
+plt.xlabel('Day')
+plt.ylabel('Number of Events')
+plt.title('Births and Deaths Over Time')
+plt.legend()
+plt.show()
+
+#%% Plot counts of SEI against time
+
+# Group by day and status, then unstack to get SEI counts per day
+sei_counts = df.groupby(['day', 'status']).size().unstack(fill_value=0)
+
+# Plot SEI over time
+sei_counts.plot(figsize=(10,5))
+plt.xlabel('Day')
+plt.ylabel('Number of Bats')
+plt.title('SEI Counts Over Time')
+plt.show()
+
+#%% Plot counts of strains over time
+
+# Group by day and strain, then count the number of bats with each strain on each day
+strain_counts = df.groupby(['day', 'strain']).size().unstack(fill_value=0)
+
+# Plot strain prevalence over time
+plt.figure(figsize=(10, 5))
+for strain in strain_counts.columns:
+    plt.plot(strain_counts.index, strain_counts[strain], label=f'Strain {strain}')
+
+plt.xlabel('Day')
+plt.ylabel('Number of Bats')
+plt.title('Strain Prevalence Over Time')
+plt.legend()
+plt.show()
+
+#%%
+
+# Group dispersal events by day
+dispersal_counts = dispersal_df.groupby('day').size()
+
+# Plot dispersal events over time
+plt.figure(figsize=(10, 5))
+plt.plot(dispersal_counts.index, dispersal_counts.values, label="Dispersal Events")
+plt.xlabel("Day")
+plt.ylabel("Number of Dispersals")
+plt.title("Dispersal Events Over Time")
+plt.legend()
+plt.show()
+
+#%% Plot roosts
+import matplotlib.pyplot as plt
+import numpy as np
+
+df_plot = df
+
+# Map roost categories to numeric values
+roost_map = {
+    "Winter Roost": 0,
+    "Summer Roost": 1
+}
+
+df_plot['roost_num'] = df_plot['roost'].map(roost_map)
+
+# Sort by bat and day
+df_plot = df_plot.sort_values(['bat_id', 'day'])
+
+plt.figure(figsize=(10, 6))
+
+# Create offsets for each bat
+unique_bats = df_plot['bat_id'].unique()
+offsets = np.linspace(-0.15, 0.15, len(unique_bats))
+
+for (bat, sub), offset in zip(df_plot.groupby('bat_id'), offsets):
+
+    # Extract arrays (no modification to df)
+    x = sub['day'].to_numpy()
+    y = sub['roost_num'].astype(float).to_numpy()
+
+    # Shift both roost levels
+    y = y + offset
+
+    plt.plot(x, y, marker='o', label=f"Bat {bat}")
+
+# Keep y-axis labels centered
+plt.yticks([0, 1], ["Winter Roost", "Summer Roost"])
+
+plt.xlabel("Day")
+plt.ylabel("Roost")
+plt.title("Bat Roost Use Over Time")
+plt.legend(title="bat_id", bbox_to_anchor=(1.05, 1), loc="upper left")
+plt.subplots_adjust(right=0.8)
+plt.grid(axis='x', linestyle='--', alpha=0.4)
+
+plt.show()
+
+
+
+
+# %%
+
+reset_globals()  # Clear global variables
+
+# -------------------- Test Run + Animate --------------------
+bats = setup()
+
+fig, ax = plt.subplots(figsize=(6, 6))
+
+dispersal_records = []  # Track dispersal events globally
+
+def update(frame):   
+    global bats, dispersal_records
+    tick = frame + start_tick
+    cont = step(bats, tick, dispersal_records)  # Use the same step function as in run_simulation()
+    if not cont and not bats:  # Stop animation if no bats remain and no return events are possible
+        anim.event_source.stop()
+
+    # record
+    bat_counts.append(len(bats))
+    bat_s_history.append(sum(1 for w in bats if w.status == "S"))
+    bat_e_history.append(sum(1 for w in bats if w.status == "E"))
+    bat_i_history.append(sum(1 for w in bats if w.status == "I"))
+    ticks.append(frame)
+
+    # Debugging: Check bat positions and roost population
+    print(f"Tick {tick}: Summer Roost Population = {len(summer_roost.bats)}")
+    for bat in summer_roost.bats:
+        print(f"Bat {bat.id}: x={bat.x}, y={bat.y}, status={bat.status}, mature={bat.mature}")
+
+    # draw
+    ax.clear()
+    
+    # Draw the summer roost as a rectangle
+    roost_x = summer_roost.x - ROOST_SIZE / 2
+    roost_y = summer_roost.y - ROOST_SIZE / 2
+    rect = plt.Rectangle((roost_x, roost_y), ROOST_SIZE, ROOST_SIZE,
+                         fill=False, edgecolor="blue", linewidth=2, linestyle="--")
+    ax.add_patch(rect)
+
+    mature_x, mature_y, mature_c = [], [], []
+    immature_x, immature_y, immature_c = [], [], []
+    
+    for w in bats:
+        # Color by infection status
+        if w.status == "I":
+            c = "red"  # Infectious bats
+        elif w.status == "E":
+            c = "orange"  # Exposed bats
+        else:
+            c = "black"  # Susceptible bats
+
+        # Separate mature and immature bats
+        if w.mature:
+            mature_x.append(w.x)
+            mature_y.append(w.y)
+            mature_c.append(c)
+        else:
+            immature_x.append(w.x)
+            immature_y.append(w.y)
+            immature_c.append(c)
+            
+    # plot circles for mature bats
+    ax.scatter(mature_x, mature_y, c=mature_c, s=30, marker="o")
+    
+    # plot crosses for immature bats
+    ax.scatter(immature_x, immature_y, c=immature_c, s=30, marker="x")
+
+
+    ax.set_xlim(0, WORLD_SIZE)
+    ax.set_ylim(0, WORLD_SIZE)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    # ax.set_title(f"Tick {frame} | Bats: {len(bats)} / {BAT_CARRYING_CAPACITY}")
+    time_info = get_time(tick)
+    ax.set_title(
+        # f"tick {get_time(frame)}"
+        f"Day {time_info['day_of_year']+1} "
+        f"(Month {time_info['month']}, Day {time_info['day_in_month']}) | "
+        f"Bats: {len(bats)} / {BAT_CARRYING_CAPACITY} | "
+        f"Summer Roost: {len(summer_roost.bats)} / {summer_roost.capacity}"
+    )
+    # ax.legend(loc="upper right")
+
+start_month = 9  # April
+start_day = 18   # 15th day of the month
+start_tick = calculate_start_tick(start_month, start_day)
+
+# anim = animation.FuncAnimation(fig, update, frames=range(start_tick, start_tick + int(YEARS_TO_TICKS * 0.1)),
+#                                 interval=10, repeat=False)
+# plt.show()
+
+
+# anim = animation.FuncAnimation(fig, update, frames=10000, interval=0.01, repeat=False)
+# plt.show()
+
+anim = animation.FuncAnimation(fig, update, frames=int(YEARS_TO_TICKS * 0.1), interval=10, repeat=False)
+plt.show()
+
+# #%%
+# # -------------------- Plots after animation --------------------
+# plt.figure(figsize=(9,5))
+# plt.plot(ticks, bat_s_history, label="Susceptible (S)", color="black")
+# plt.plot(ticks, bat_e_history, label="Exposed (E)", color="orange")
+# plt.plot(ticks, bat_i_history, label="Infectious (I)", color="red")
+# plt.xlabel("Ticks"); plt.ylabel("Bats")
+# plt.title(f"Bat SEIR dynamics (incubation={INCUBATION_TICKS} ticks)")
+# plt.legend()
+# plt.show()
+
